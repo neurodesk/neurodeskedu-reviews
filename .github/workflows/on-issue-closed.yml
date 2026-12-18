@@ -15,6 +15,10 @@ on:
   issues:
     types: [closed]
 
+concurrency:
+  group: on-issue-closed-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   warn-missing-reviewed-label:
     if: >-
@@ -69,7 +73,7 @@ jobs:
               issue_number: issue.number,
               per_page: 100,
             });
-            if (comments.some(c => (c.body || '').includes(marker))) {
+            if (comments.some(c => c.user?.login === 'github-actions[bot]' && (c.body || '').includes(marker))) {
               core.info('Reminder already posted on this issue, skipping.');
               return;
             }
