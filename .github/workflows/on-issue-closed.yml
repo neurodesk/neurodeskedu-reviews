@@ -1,0 +1,101 @@
+# Guardrail: remind the editor when an active review issue is closed as
+# completed without the `reviewed` label.
+#
+# In this repo, `on-review-complete.yml` only triggers when the `reviewed`
+# label is added (recording the commit SHA, cleaning up intermediate labels,
+# and dispatching a badge rebuild). Closing an issue directly leaves it
+# unlabelled, which causes the content repo's registry generator to drop it
+# as closed-unreviewed and flip the page badge to "Unreviewed".
+#
+# Issues closed as "Not planned" (e.g. superseded/cancelled) are ignored.
+
+name: Guardrail — closed without reviewed label
+
+on:
+  issues:
+    types: [closed]
+
+concurrency:
+  group: on-issue-closed-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  warn-missing-reviewed-label:
+    if: >-
+      !github.event.issue.pull_request &&
+      github.event.issue.state_reason != 'not_planned' &&
+      (contains(github.event.issue.labels.*.name, 'review:checklist-complete') ||
+       contains(github.event.issue.labels.*.name, 'review:in-progress')) &&
+      !contains(github.event.issue.labels.*.name, 'reviewed') &&
+      !contains(github.event.issue.labels.*.name, 'review:accepted') &&
+      !contains(github.event.issue.labels.*.name, 'review:stale')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+
+    steps:
+      - name: Remind editor to add reviewed label if accepted
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const body = issue.body || '';
+
+            // Only act on tracked review issues.
+            if (!/<!--\s*nd-review\b[\s\S]*?-->/i.test(body)) {
+              core.info('Issue has no nd-review block, skipping.');
+              return;
+            }
+
+            // Re-check live labels case-insensitively in case a label was just added.
+            const { data: live } = await github.rest.issues.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+            });
+            const labels = new Set(
+              (live.labels || []).map(l => (typeof l === 'string' ? l : l.name || '').toLowerCase())
+            );
+            if (labels.has('reviewed') || labels.has('review:accepted') || labels.has('review:stale')) {
+              core.info('Issue already has a terminal review label, skipping.');
+              return;
+            }
+            const active = ['review:checklist-complete', 'review:in-progress'].filter(l => labels.has(l));
+            if (active.length === 0) {
+              core.info('No active review labels remain, skipping.');
+              return;
+            }
+
+            const marker = '<!-- nd-closed-without-reviewed -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              per_page: 100,
+            });
+            if (comments.some(c => c.user?.login === 'github-actions[bot]' && (c.body || '').includes(marker))) {
+              core.info('Reminder already posted on this issue, skipping.');
+              return;
+            }
+
+            const sender = context.payload.sender?.login;
+            const mention = sender && !sender.endsWith('[bot]') ? `@${sender}` : '@stebo85';
+            const labelList = active.map(l => `\`${l}\``).join(' and ');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: [
+                marker,
+                `⚠️ **Review issue closed without the \`reviewed\` label.**`,
+                ``,
+                `${mention} — this issue still carries ${labelList}, ` +
+                `so the review-completion workflow has not run and the page will show as **Unreviewed** on NeurodeskEDU.`,
+                ``,
+                `- **If this review was accepted:** add the \`reviewed\` label (this works even while the issue is closed — it will record the review commit SHA, clean up intermediate labels, and update the badge).`,
+                `- **If this review was cancelled or superseded:** no action needed (closing as *Not planned* skips this reminder).`,
+              ].join('\n'),
+            });
+
+            core.info(`Posted missing-reviewed-label reminder on issue #${issue.number}`);
