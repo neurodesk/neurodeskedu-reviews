@@ -89,6 +89,19 @@ jobs:
               return;
             }
 
+            // source_path is used to build file paths and comments: accept a plain
+            // relative path to a .ipynb or .md file only.
+            const pathSegments = sourcePath.split('/');
+            if (
+              !/^[A-Za-z0-9._+()@\/-]+$/.test(sourcePath) ||
+              /^[\/-]/.test(sourcePath) ||
+              !/\.(ipynb|md)$/.test(sourcePath) ||
+              pathSegments.some((s) => s === '' || s === '.' || s === '..')
+            ) {
+              core.setFailed('source_path in the nd-review block is not a plain relative path.');
+              return;
+            }
+
             core.setOutput('review_id', reviewId);
             core.setOutput('source_path', sourcePath);
 
@@ -96,9 +109,11 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         id: sha
         uses: actions/github-script@v7
+        env:
+          SOURCE_PATH: ${{ steps.meta.outputs.source_path }}
         with:
           script: |
-            const sourcePath = '${{ steps.meta.outputs.source_path }}';
+            const sourcePath = process.env.SOURCE_PATH;
 
             const commits = await github.rest.repos.listCommits({
               owner: 'neurodesk',
@@ -121,9 +136,11 @@ jobs:
       - name: Update issue body with new SHA
         if: steps.guard.outputs.skip != 'true'
         uses: actions/github-script@v7
+        env:
+          COMMIT_SHA: ${{ steps.sha.outputs.commit_sha }}
         with:
           script: |
-            const sha = '${{ steps.sha.outputs.commit_sha }}';
+            const sha = process.env.COMMIT_SHA;
             const today = new Date().toISOString().split('T')[0];
 
             // Fetch current body (not stale payload) to avoid overwriting concurrent edits
@@ -161,9 +178,12 @@ jobs:
       - name: Post confirmation and fix labels
         if: steps.guard.outputs.skip != 'true'
         uses: actions/github-script@v7
+        env:
+          COMMIT_SHA: ${{ steps.sha.outputs.commit_sha }}
+          SOURCE_PATH: ${{ steps.meta.outputs.source_path }}
         with:
           script: |
-            const sha = '${{ steps.sha.outputs.commit_sha }}';
+            const sha = process.env.COMMIT_SHA;
             const today = new Date().toISOString().split('T')[0];
 
             await github.rest.issues.createComment({
@@ -175,7 +195,7 @@ jobs:
                 ``,
                 `| Field | Value |`,
                 `|-------|-------|`,
-                `| Source | \`${{ steps.meta.outputs.source_path }}\` |`,
+                `| Source | \`${process.env.SOURCE_PATH}\` |`,
                 `| Commit | [\`${sha.slice(0, 7)}\`](https://github.com/neurodesk/neurodeskedu/commit/${sha}) |`,
                 `| Date | ${today} |`,
                 ``,
