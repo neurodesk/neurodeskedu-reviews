@@ -1,19 +1,44 @@
-# Post the reviewer checklist when a review enters the in-progress phase.
+# Start a review: move the issue to in-progress and post the reviewer checklist.
 #
-# Triggered when the `review:in-progress` label is added to an issue.
-# Reads the checklist template from .buffy/templates/, replaces
-# placeholders with actual GitHub handles, and posts it as a comment.
+# Triggers:
+#   - A reviewer is assigned to an issue labelled `review:queued` or
+#     `review:in-progress`.
+#   - The `review:in-progress` label is added.
+#
+# Both paths run the same idempotent steps, so the editor can assign, label,
+# or do both in any order:
+#   1. Re-check the live issue: skip if it is closed, already accepted, or no
+#      longer queued/in-progress (an earlier event may have been overtaken).
+#   2. Ensure `review:in-progress` is set (and drop `review:queued`).
+#   3. If no reviewer is assigned yet, post a reminder and wait for assignment.
+#   4. Post one checklist per review cycle, addressed to the assigned
+#      reviewers. A cycle ends when the review SHA is recorded (on-review-complete
+#      or on-review-refresh), so a re-review gets a fresh checklist; duplicate events
+#      post nothing. To give a replacement reviewer a fresh checklist, delete
+#      the old checklist comment, then assign the new reviewer.
+#
+# Labels added with GITHUB_TOKEN do not trigger other workflows, which is why
+# the assignment path posts the checklist itself instead of relying on the
+# `labeled` event.
 
-name: Post reviewer checklist
+name: Start review
 
 on:
   issues:
-    types: [labeled]
+    types: [assigned, labeled]
 
 jobs:
-  post-checklist:
-    if: github.event.label.name == 'review:in-progress'
+  start-review:
+    if: >-
+      (github.event.action == 'labeled' &&
+       github.event.label.name == 'review:in-progress') ||
+      (github.event.action == 'assigned' &&
+       (contains(github.event.issue.labels.*.name, 'review:queued') ||
+        contains(github.event.issue.labels.*.name, 'review:in-progress')))
     runs-on: ubuntu-latest
+    concurrency:
+      group: review-start-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -21,42 +46,199 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Post reviewer checklist as comment
+      - name: Ensure in-progress label and reviewer checklist
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const issue = context.payload.issue;
-            const body = issue.body || '';
-            const labels = issue.labels.map(l => l.name);
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const issue_number = context.issue.number;
 
-            // --- Guardrail G1: warn if no reviewer is assigned ---
-            const assignees = (issue.assignees || []).map(a => a.login).filter(Boolean);
-            if (assignees.length === 0) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                body: [
-                  `⚠️ **No reviewer assigned.**`,
-                  ``,
-                  `The \`review:in-progress\` label was added but no one ` +
-                  `is assigned to this issue. The checklist will use a ` +
-                  `placeholder name.`,
-                  ``,
-                  `Please assign a reviewer using the **Assignees** ` +
-                  `panel on the right.`,
-                ].join('\n'),
-              });
+            const CHECKLIST_MARKER = '<!-- nd-reviewer-checklist -->';
+            const NO_REVIEWER_MARKER = '<!-- nd-no-reviewer -->';
+            const COMPLETE_MARKER = '<!-- nd-review-complete -->';
+            const REREVIEW_MARKER = '<!-- nd-rereview-started -->';
+            const isBot = (c) => c.user?.login === 'github-actions[bot]';
+
+            // Read live state: runs are serialised per issue, so the payload may be stale.
+            const { data: live } = await github.rest.issues.get({ ...repo, issue_number });
+            const labels = (live.labels || []).map(l => (typeof l === 'string' ? l : l.name));
+            const assignees = (live.assignees || []).map(a => a.login).filter(Boolean);
+
+            // --- 1. Re-check eligibility against live state ---
+            // A labeled run needs the label to still be there; an assignment only
+            // starts a review that is queued (not one that was already accepted).
+            const inProgress = labels.includes('review:in-progress');
+            const eligible = live.state === 'open' && (
+              context.payload.action === 'labeled'
+                ? inProgress
+                : inProgress || (labels.includes('review:queued') && !labels.includes('reviewed'))
+            );
+            if (!eligible) {
+              core.info('Issue is closed, already accepted, or no longer queued/in-progress; skipping.');
+              return;
             }
 
-            // --- Guardrail G3: detect re-review of already-reviewed issue ---
-            if (labels.includes('reviewed')) {
+            const removeLabel = async (name) => {
+              try {
+                await github.rest.issues.removeLabel({ ...repo, issue_number, name });
+                core.info(`Removed ${name}`);
+              } catch (e) {
+                if (e.status !== 404) throw e; // 404: already removed
+              }
+            };
+
+            // --- 2. Ensure review:in-progress (assignment path) and drop review:queued ---
+            if (!inProgress) {
+              await github.rest.issues.addLabels({ ...repo, issue_number, labels: ['review:in-progress'] });
+              core.info('Added review:in-progress');
+            }
+            if (labels.includes('review:queued')) await removeLabel('review:queued');
+
+            // --- Find the current review cycle in the comment history ---
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...repo, issue_number, per_page: 100,
+            });
+            let cycleStart = -1;
+            comments.forEach((c, i) => {
+              const b = c.body || '';
+              if (isBot(c) && (b.includes(COMPLETE_MARKER) || b.startsWith('✅ **Review SHA recorded.**'))) {
+                cycleStart = i;
+              }
+            });
+            const cycle = comments.slice(cycleStart + 1).filter(isBot);
+
+            // One checklist per cycle (legacy checklists have the heading but no marker).
+            const hasChecklist = cycle.some(c => {
+              const b = c.body || '';
+              return b.includes(CHECKLIST_MARKER) || b.startsWith('## Review checklist for');
+            });
+            if (hasChecklist) {
+              core.info('A reviewer checklist already exists for this review cycle, skipping.');
+              return;
+            }
+
+            // --- 3. Guardrail G1: wait for a reviewer before posting the checklist ---
+            if (assignees.length === 0) {
+              if (!cycle.some(c => (c.body || '').includes(NO_REVIEWER_MARKER))) {
+                await github.rest.issues.createComment({
+                  ...repo, issue_number,
+                  body: [
+                    NO_REVIEWER_MARKER,
+                    `⚠️ **No reviewer assigned.**`,
+                    ``,
+                    `The \`review:in-progress\` label was added but no one ` +
+                    `is assigned to this issue. The reviewer checklist will ` +
+                    `be posted as soon as a reviewer is assigned using the ` +
+                    `**Assignees** panel on the right.`,
+                  ].join('\n'),
+                });
+              }
+              core.info('No reviewer assigned yet; checklist deferred.');
+              return;
+            }
+
+            // --- 4. Build and post the reviewer checklist ---
+            let checklist;
+            try {
+              checklist = fs.readFileSync('.buffy/templates/reviewer_checklist.md', 'utf8');
+            } catch (e) {
+              core.setFailed(`Template file missing: ${e.message}`);
+              return;
+            }
+
+            // source_path is used in URLs and the comment: accept a plain
+            // relative path to a .ipynb or .md file only.
+            const metaMatch = (live.body || '').match(/<!--\s*nd-review\s*\n([\s\S]*?)-->/);
+            let sp = metaMatch ? (metaMatch[1].match(/source_path:\s*(\S+)/) || [])[1] : null;
+            if (sp && (
+              !/^[A-Za-z0-9._+()@\/-]+$/.test(sp) ||
+              /^[\/-]/.test(sp) ||
+              !/\.(ipynb|md)$/.test(sp) ||
+              sp.split('/').some(s => s === '' || s === '.' || s === '..')
+            )) {
+              core.warning('source_path in the nd-review block is not a plain relative path; skipping links.');
+              sp = null;
+            }
+
+            // Author names: `**Author:**` line in the first cells/lines, or
+            // `authors:` in MyST front matter (used by .md pages).
+            // Use the rest of the paragraph when the first line is only HTML markup.
+            const fromBold = (text) => {
+              const m = text.match(/\*\*Authors?:?\*\*:?[ \t]*([^\n]*)((?:\n(?![ \t]*\n)[^\n]*)*)/i);
+              if (!m) return null;
+              const clean = (s) => s.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').replace(/\*+$/, '').trim();
+              return clean(m[1]) || clean(m[2]) || null;
+            };
+            const fromFrontMatter = (text) => {
+              const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+              if (!fm) return null;
+              const block = fm[1].match(/^authors:[^\n]*\n((?:[ \t]+[^\n]*\n?|-[^\n]*\n?)*)/m);
+              if (!block) return null;
+              // Prefer `- name: X` entries; fall back to top-level `- X` items.
+              let items = [...block[1].matchAll(/^\s*-?\s*name:\s*(.+)$/gm)];
+              if (!items.length) items = [...block[1].matchAll(/^-\s*(.+)$/gm)];
+              const names = items
+                .map(m => m[1].trim().replace(/^['"]|['"]$/g, ''))
+                .filter(n => n && !/^[A-Za-z_]+:/.test(n));
+              return names.length ? names.join(', ') : null;
+            };
+
+            let authorName = 'the author';
+            if (sp) {
+              try {
+                const res = await fetch(`https://raw.githubusercontent.com/neurodesk/neurodeskedu/main/books/${sp}`);
+                if (res.ok) {
+                  const text = await res.text();
+                  let found = null;
+                  if (sp.endsWith('.ipynb')) {
+                    const cells = (JSON.parse(text).cells || []).slice(0, 5)
+                      .map(c => [].concat(c.source || []).join(''));
+                    for (const src of cells) {
+                      found = fromBold(src);
+                      if (found) break;
+                    }
+                    if (!found && cells.length) found = fromFrontMatter(cells[0]);
+                  } else {
+                    found = fromFrontMatter(text) ||
+                      fromBold(text.split('\n').slice(0, 60).join('\n'));
+                  }
+                  if (found) authorName = found.split('\n')[0].trim();
+                }
+              } catch (e) {
+                core.warning(`Could not fetch source for author lookup: ${e.message}`);
+              }
+            }
+
+            // Template already has @ before {{sender}}, so don't add @
+            checklist = checklist.replace(/\{\{sender\}\}/g, assignees.join(' & @'));
+            checklist = checklist.replace(/\{\{author-handle\}\}/g, authorName);
+
+            if (sp) {
+              const pageSlug = sp.replace(/\.(ipynb|md)$/, '.html');
+              checklist += [
+                '',
+                '',
+                '---',
+                '### Quick links',
+                '',
+                `- **Source:** [\`${sp}\`](https://github.com/neurodesk/neurodeskedu/blob/main/books/${sp})`,
+                `- **Rendered page:** [staging](https://neurodesk.github.io/neurodeskedu/${pageSlug}) · ` +
+                `[production](https://neurodesk.org/edu/${pageSlug})`,
+              ].join('\n');
+            }
+
+            // A completion label left from a deleted checklist must not carry over.
+            if (labels.includes('review:checklist-complete')) {
+              await removeLabel('review:checklist-complete');
+            }
+
+            // Guardrail G3: re-review of an already-reviewed issue (once per cycle)
+            if (labels.includes('reviewed') && !cycle.some(c => (c.body || '').includes(REREVIEW_MARKER))) {
               await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
+                ...repo, issue_number,
                 body: [
+                  REREVIEW_MARKER,
                   `ℹ️ **Re-review started.**`,
                   ``,
                   `This issue was already marked as \`reviewed\`. A new ` +
@@ -66,88 +248,9 @@ jobs:
               });
             }
 
-            // Read the reviewer checklist template
-            let checklist;
-            try {
-              checklist = fs.readFileSync(
-                '.buffy/templates/reviewer_checklist.md',
-                'utf8'
-              );
-            } catch (e) {
-              core.setFailed(`Template file missing: ${e.message}`);
-              return;
-            }
-
-            // Extract source_path from nd-review block (used for author lookup and quick links)
-            const metaMatch = body.match(/<!--\s*nd-review\s*\n([\s\S]*?)-->/);
-            const sp = metaMatch
-              ? (metaMatch[1].match(/source_path:\s*(\S+)/) || [])[1]
-              : null;
-
-            // Determine reviewer(s)
-            // Note: template already has @ before {{sender}}, so don't add @
-            const reviewerName = assignees.length > 0
-              ? assignees.join(' & @')
-              : 'reviewer';
-
-            // Look up author name from notebook content (first 5 cells, **Author:** pattern)
-            let authorName = 'the author';
-            if (sp) {
-              try {
-                const rawUrl =
-                  `https://raw.githubusercontent.com/neurodesk/neurodeskedu/main/books/${sp}`;
-                const nbRes = await fetch(rawUrl);
-                if (nbRes.ok) {
-                  const nb = await nbRes.json();
-                  for (let i = 0; i < Math.min(5, (nb.cells || []).length); i++) {
-                    const src = (nb.cells[i].source || []).join('');
-                    const m = src.match(/\*\*Authors?:?\*\*:?\s*(.+)/i);
-                    if (m) {
-                      authorName = m[1].trim().replace(/\*+$/, '').trim()
-                        .split('\n')[0].trim();
-                      break;
-                    }
-                  }
-                }
-              } catch (e) {
-                core.warning(`Could not fetch notebook for author lookup: ${e.message}`);
-              }
-            }
-
-            // Replace Buffy-style placeholders
-            checklist = checklist.replace(/\{\{sender\}\}/g, reviewerName);
-            checklist = checklist.replace(/\{\{author-handle\}\}/g, authorName);
-
-            // Append quick links
-            if (sp) {
-              const pageSlug = sp
-                .replace(/\.ipynb$/, '.html')
-                .replace(/\.md$/, '.html');
-              const sourceUrl =
-                `https://github.com/neurodesk/neurodeskedu/blob/main/books/${sp}`;
-              const stagingUrl =
-                `https://neurodesk.github.io/neurodeskedu/${pageSlug}`;
-              const prodUrl =
-                `https://neurodesk.org/edu/${pageSlug}`;
-
-              checklist += [
-                '',
-                '',
-                '---',
-                '### Quick links',
-                '',
-                `- **Source:** [\`${sp}\`](${sourceUrl})`,
-                `- **Rendered page:** [staging](${stagingUrl}) · [production](${prodUrl})`,
-              ].join('\n');
-            }
-
             await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issue.number,
-              body: checklist,
+              ...repo, issue_number,
+              body: `${checklist.trimEnd()}\n\n${CHECKLIST_MARKER}`,
             });
 
-            core.info(
-              `Posted reviewer checklist for @${reviewerName} on issue #${issue.number}`
-            );
+            core.info(`Posted reviewer checklist for @${assignees.join(', @')} on issue #${issue_number}`);

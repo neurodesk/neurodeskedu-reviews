@@ -6,8 +6,9 @@
 #   2. Auto-generates a UUID (review_id).
 #   3. Appends a machine-readable <!-- nd-review --> block to the issue body.
 #   4. Updates the issue title.
-#   5. Dispatches to neurodesk/neurodeskedu to write the UUID into the
-#      notebook/page metadata (so the badge system can link them).
+#
+# The UUID still has to be added to the notebook/page metadata in
+# neurodesk/neurodeskedu (detect-new-notebooks opens that PR for new files).
 
 name: Prepare review metadata
 
@@ -24,7 +25,6 @@ jobs:
 
     steps:
       - name: Parse form, generate UUID, inject metadata block
-        id: inject
         uses: actions/github-script@v7
         with:
           script: |
@@ -39,7 +39,6 @@ jobs:
                 'Issue already has an nd-review block (created by ' +
                 'detect-new-notebooks). Skipping UUID generation.'
               );
-              core.setOutput('skip_dispatch', 'true');
 
               // Still post the summary comment so the issue looks complete
               const idMatch = body.match(/review_id:\s*(\S+)/);
@@ -122,11 +121,6 @@ jobs:
               `source_path=${sourcePath}`
             );
 
-            // Pass outputs to the dispatch step
-            core.setOutput('review_id', reviewId);
-            core.setOutput('source_path', sourcePath);
-            core.setOutput('skip_dispatch', 'false');
-
             // Build links to the rendered page
             const pageSlug = sourcePath
               .replace(/\.ipynb$/, '.html')
@@ -154,45 +148,3 @@ jobs:
                 `metadata contains \`nd_review_id: ${reviewId}\`.`,
               ].join('\n'),
             });
-
-      - name: Dispatch UUID to neurodeskedu repo
-        if: steps.inject.outputs.skip_dispatch != 'true'
-        uses: actions/github-script@v7
-        env:
-          CONTENT_REPO_OWNER: neurodesk
-          CONTENT_REPO_NAME: neurodeskedu
-          REVIEW_ID: ${{ steps.inject.outputs.review_id }}
-          SOURCE_PATH: ${{ steps.inject.outputs.source_path }}
-        with:
-          github-token: ${{ secrets.NEURODESKEDU_DISPATCH_TOKEN }}
-          script: |
-            const reviewId = process.env.REVIEW_ID;
-            const sourcePath = process.env.SOURCE_PATH;
-
-            if (!reviewId || !sourcePath) {
-              core.warning('Missing review_id or source_path from previous step. Skipping dispatch.');
-              return;
-            }
-
-            try {
-              await github.rest.repos.createDispatchEvent({
-                owner: process.env.CONTENT_REPO_OWNER,
-                repo: process.env.CONTENT_REPO_NAME,
-                event_type: 'inject-review-id',
-                client_payload: {
-                  review_id: reviewId,
-                  source_path: sourcePath,
-                  issue_number: context.issue.number,
-                  reviews_repo: `${context.repo.owner}/${context.repo.repo}`,
-                },
-              });
-              core.info(
-                `Dispatched inject-review-id to ${process.env.CONTENT_REPO_OWNER}/${process.env.CONTENT_REPO_NAME}`
-              );
-            } catch (err) {
-              core.warning(
-                `Could not dispatch to content repo: ${err.message}. ` +
-                `The UUID must be added to the notebook metadata manually ` +
-                `or via the detect-new-notebooks workflow.`
-              );
-            }
