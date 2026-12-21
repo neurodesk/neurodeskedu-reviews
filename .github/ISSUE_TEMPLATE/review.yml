@@ -39,7 +39,7 @@ body:
 
         1. A UUID is auto-generated and a metadata block is injected into this issue.
         2. A summary comment is posted with links to the source file and rendered page.
-        3. An editor assigns a reviewer and adds the `review:in-progress` label.
-        4. A reviewer checklist (16 items) is posted automatically as a comment.
+        3. An editor assigns a reviewer; the issue moves to `review:in-progress` automatically.
+        4. A reviewer checklist (18 items) is posted automatically as a comment.
         5. When all checklist items are ticked, the editor is notified automatically.
         6. The editor adds the `reviewed` label — a GitHub Action records the commit SHA and posts a confirmation.

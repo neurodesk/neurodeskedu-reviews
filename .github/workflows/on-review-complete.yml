@@ -1,5 +1,6 @@
 # Handle review completion: record commit SHA, post congratulations,
-# and post the post-review checklist.
+# and post the post-review checklist. The badge registry in
+# neurodesk/neurodeskedu picks up the change on its next scheduled run.
 #
 # Triggered when the `reviewed` label is added to an issue.
 # Combines three actions that all happen at acceptance time:
@@ -28,10 +29,29 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const labels = context.payload.issue.labels.map(l => l.name);
+            // G2: warn if no reviewer checklist was posted in this review cycle.
+            // Check comments, not current labels: an editor can clear
+            // review:in-progress in the same click that adds `reviewed`.
+            const isBot = (c) => c.user?.login === 'github-actions[bot]';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            let cycleStart = -1;
+            comments.forEach((c, i) => {
+              const b = c.body || '';
+              if (isBot(c) && (b.includes('<!-- nd-review-complete -->') || b.startsWith('✅ **Review SHA recorded.**'))) {
+                cycleStart = i;
+              }
+            });
+            const hasChecklist = comments.slice(cycleStart + 1).some(c => {
+              const b = c.body || '';
+              return isBot(c) && (b.includes('<!-- nd-reviewer-checklist -->') || b.startsWith('## Review checklist for'));
+            });
 
-            // G2: warn if review:in-progress was never added
-            if (!labels.includes('review:in-progress')) {
+            if (!hasChecklist) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -39,9 +59,8 @@ jobs:
                 body: [
                   `ℹ️ **Review approved without checklist process.**`,
                   ``,
-                  `The \`reviewed\` label was added but this issue ` +
-                  `was never marked \`review:in-progress\`. The ` +
-                  `reviewer checklist was not posted.`,
+                  `The \`reviewed\` label was added but no reviewer ` +
+                  `checklist was posted for this review.`,
                   ``,
                   `If this was intentional (e.g. trusted reviewer, ` +
                   `batch approval), ignore this note.`,
@@ -183,6 +202,8 @@ jobs:
                 `| Source | \`${process.env.SOURCE_PATH}\` |`,
                 `| Commit | [\`${sha.slice(0, 7)}\`](https://github.com/neurodesk/neurodeskedu/commit/${sha}) |`,
                 `| Date | ${today} |`,
+                ``,
+                `<!-- nd-review-complete -->`,
               ].join('\n'),
             });
 
@@ -230,8 +251,9 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            // Remove lifecycle labels that are no longer relevant
-            for (const label of ['review:queued', 'review:in-progress', 'review:checklist-complete']) {
+            // Remove lifecycle labels that are no longer relevant (review:stale
+            // would otherwise outrank the new review in the badge registry)
+            for (const label of ['review:queued', 'review:in-progress', 'review:checklist-complete', 'review:stale']) {
               try {
                 await github.rest.issues.removeLabel({
                   owner: context.repo.owner,
@@ -241,25 +263,6 @@ jobs:
                 });
                 core.info(`Removed ${label}`);
               } catch (e) {
-                // Label may not be present — that's fine
+                if (e.status !== 404) throw e; // 404: label not present
               }
-            }
-
-      - name: Dispatch reviews-updated to content repo
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ secrets.NEURODESKEDU_DISPATCH_TOKEN }}
-          script: |
-            try {
-              await github.rest.repos.createDispatchEvent({
-                owner: 'neurodesk',
-                repo:  'neurodeskedu',
-                event_type: 'reviews-updated',
-              });
-              core.info('Dispatched reviews-updated to neurodesk/neurodeskedu — badge rebuild triggered.');
-            } catch (err) {
-              core.warning(
-                `Could not dispatch reviews-updated: ${err.message}. ` +
-                `The badge registry will update on the next scheduled run (every 6h).`
-              );
             }
