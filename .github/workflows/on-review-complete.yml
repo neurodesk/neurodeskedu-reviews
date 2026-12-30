@@ -23,10 +23,10 @@ jobs:
       issues: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Guardrail — warn if review process was skipped
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             // G2: warn if no reviewer checklist was posted in this review cycle.
@@ -70,7 +70,7 @@ jobs:
 
       - name: Extract nd-review metadata from issue body
         id: meta
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const body = context.payload.issue.body || '';
@@ -112,7 +112,7 @@ jobs:
 
       - name: Look up latest commit SHA for source file
         id: sha
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           SOURCE_PATH: ${{ steps.meta.outputs.source_path }}
         with:
@@ -139,7 +139,7 @@ jobs:
             core.info(`Latest commit for ${sourcePath}: ${sha}`);
 
       - name: Update issue body with SHA and date
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           COMMIT_SHA: ${{ steps.sha.outputs.commit_sha }}
         with:
@@ -181,7 +181,7 @@ jobs:
             });
 
       - name: Post SHA confirmation comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           COMMIT_SHA: ${{ steps.sha.outputs.commit_sha }}
           SOURCE_PATH: ${{ steps.meta.outputs.source_path }}
@@ -208,7 +208,7 @@ jobs:
             });
 
       - name: Post congratulations
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
@@ -228,7 +228,7 @@ jobs:
             });
 
       - name: Post post-review checklist
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
@@ -248,7 +248,7 @@ jobs:
             });
 
       - name: Clean up intermediate labels
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             // Remove lifecycle labels that are no longer relevant (review:stale
