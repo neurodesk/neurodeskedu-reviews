@@ -260,7 +260,7 @@ jobs:
           script: |
             // Remove lifecycle labels that are no longer relevant (review:stale
             // would otherwise outrank the new review in the badge registry)
-            for (const label of ['review:queued', 'review:in-progress', 'review:checklist-complete', 'review:stale']) {
+            for (const label of ['review:queued', 'tutorial-review:queued', 'review:in-progress', 'review:checklist-complete', 'review:stale']) {
               try {
                 await github.rest.issues.removeLabel({
                   owner: context.repo.owner,

@@ -1,15 +1,16 @@
 # Start a review: move the issue to in-progress and post the reviewer checklist.
 #
 # Triggers:
-#   - A reviewer is assigned to an issue labelled `review:queued` or
-#     `review:in-progress`.
+#   - A reviewer is assigned to an issue labelled `review:queued`,
+#     `tutorial-review:queued`, or `review:in-progress`.
 #   - The `review:in-progress` label is added.
 #
 # Both paths run the same idempotent steps, so the editor can assign, label,
 # or do both in any order:
 #   1. Re-check the live issue: skip if it is closed, already accepted, or no
 #      longer queued/in-progress (an earlier event may have been overtaken).
-#   2. Ensure `review:in-progress` is set (and drop `review:queued`).
+#   2. Ensure `review:in-progress` is set (and drop `review:queued` /
+#      `tutorial-review:queued`).
 #   3. If no reviewer is assigned yet, post a reminder and wait for assignment.
 #   4. Post one checklist per review cycle, addressed to the assigned
 #      reviewers. A cycle ends when the review SHA is recorded (on-review-complete
@@ -34,6 +35,7 @@ jobs:
        github.event.label.name == 'review:in-progress') ||
       (github.event.action == 'assigned' &&
        (contains(github.event.issue.labels.*.name, 'review:queued') ||
+        contains(github.event.issue.labels.*.name, 'tutorial-review:queued') ||
         contains(github.event.issue.labels.*.name, 'review:in-progress')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -72,10 +74,11 @@ jobs:
             // A labeled run needs the label to still be there; an assignment only
             // starts a review that is queued (not one that was already accepted).
             const inProgress = labels.includes('review:in-progress');
+            const queued = labels.includes('review:queued') || labels.includes('tutorial-review:queued');
             const eligible = live.state === 'open' && (
               context.payload.action === 'labeled'
                 ? inProgress
-                : inProgress || (labels.includes('review:queued') && !labels.includes('reviewed'))
+                : inProgress || (queued && !labels.includes('reviewed'))
             );
             if (!eligible) {
               core.info('Issue is closed, already accepted, or no longer queued/in-progress; skipping.');
@@ -91,12 +94,14 @@ jobs:
               }
             };
 
-            // --- 2. Ensure review:in-progress (assignment path) and drop review:queued ---
+            // --- 2. Ensure review:in-progress (assignment path) and drop queued labels ---
             if (!inProgress) {
               await github.rest.issues.addLabels({ ...repo, issue_number, labels: ['review:in-progress'] });
               core.info('Added review:in-progress');
             }
-            if (labels.includes('review:queued')) await removeLabel('review:queued');
+            for (const label of ['review:queued', 'tutorial-review:queued']) {
+              if (labels.includes(label)) await removeLabel(label);
+            }
 
             // --- Find the current review cycle in the comment history ---
             const comments = await github.paginate(github.rest.issues.listComments, {
