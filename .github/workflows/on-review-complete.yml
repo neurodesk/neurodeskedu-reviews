@@ -18,12 +18,19 @@ jobs:
   complete-review:
     if: github.event.label.name == 'reviewed'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Job-level, so events skipped by `if` never take the group's pending slot.
+    concurrency:
+      group: on-review-complete-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Guardrail — warn if review process was skipped
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7

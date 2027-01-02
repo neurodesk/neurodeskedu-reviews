@@ -36,6 +36,7 @@ jobs:
        (contains(github.event.issue.labels.*.name, 'review:queued') ||
         contains(github.event.issue.labels.*.name, 'review:in-progress')))
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     concurrency:
       group: review-start-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -45,6 +46,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Ensure in-progress label and reviewer checklist
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
@@ -184,27 +187,41 @@ jobs:
               return names.length ? names.join(', ') : null;
             };
 
+            // Notebooks with outputs reach tens of MB; anything far larger is skipped.
+            const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
             let authorName = 'the author';
             if (sp) {
               try {
-                const res = await fetch(`https://raw.githubusercontent.com/neurodesk/neurodeskedu/main/books/${sp}`);
-                if (res.ok) {
-                  const text = await res.text();
-                  let found = null;
-                  if (sp.endsWith('.ipynb')) {
-                    const cells = (JSON.parse(text).cells || []).slice(0, 5)
-                      .map(c => [].concat(c.source || []).join(''));
-                    for (const src of cells) {
-                      found = fromBold(src);
-                      if (found) break;
-                    }
-                    if (!found && cells.length) found = fromFrontMatter(cells[0]);
-                  } else {
-                    found = fromFrontMatter(text) ||
-                      fromBold(text.split('\n').slice(0, 60).join('\n'));
+                // The signal covers the response body as well as the headers.
+                const res = await fetch(
+                  `https://raw.githubusercontent.com/neurodesk/neurodeskedu/main/books/${sp}`,
+                  { signal: AbortSignal.timeout(15000) }
+                );
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const chunks = [];
+                let size = 0;
+                for await (const chunk of res.body) {
+                  size += chunk.length;
+                  if (size > MAX_SOURCE_BYTES) {
+                    throw new Error(`source file is larger than ${MAX_SOURCE_BYTES} bytes`);
                   }
-                  if (found) authorName = found.split('\n')[0].trim();
+                  chunks.push(chunk);
                 }
+                const text = new TextDecoder().decode(Buffer.concat(chunks));
+                let found = null;
+                if (sp.endsWith('.ipynb')) {
+                  const cells = (JSON.parse(text).cells || []).slice(0, 5)
+                    .map(c => [].concat(c.source || []).join(''));
+                  for (const src of cells) {
+                    found = fromBold(src);
+                    if (found) break;
+                  }
+                  if (!found && cells.length) found = fromFrontMatter(cells[0]);
+                } else {
+                  found = fromFrontMatter(text) ||
+                    fromBold(text.split('\n').slice(0, 60).join('\n'));
+                }
+                if (found) authorName = found.split('\n')[0].trim();
               } catch (e) {
                 core.warning(`Could not fetch source for author lookup: ${e.message}`);
               }
@@ -223,7 +240,7 @@ jobs:
                 '### Quick links',
                 '',
                 `- **Source:** [\`${sp}\`](https://github.com/neurodesk/neurodeskedu/blob/main/books/${sp})`,
-                `- **Rendered page:** [staging](https://neurodesk.github.io/neurodeskedu/${pageSlug}) · ` +
+                `- **Rendered page:** [staging](https://neurodesk.github.io/edu/${pageSlug}) · ` +
                 `[production](https://neurodesk.org/edu/${pageSlug})`,
               ].join('\n');
             }
