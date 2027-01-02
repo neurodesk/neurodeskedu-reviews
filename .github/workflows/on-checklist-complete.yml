@@ -26,6 +26,7 @@ jobs:
       !github.event.issue.pull_request &&
       contains(github.event.issue.labels.*.name, 'review:in-progress')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       issues: write
 
@@ -39,8 +40,17 @@ jobs:
             const comment = context.payload.comment;
             const body = comment.body || '';
 
-            // Only process comments that look like our reviewer checklist
-            if (!body.includes('## Review checklist for')) {
+            // Only a checklist posted by the workflows counts. Anyone can write
+            // a comment with the same heading and tick every box.
+            if (comment.user?.login !== 'github-actions[bot]') {
+              core.info('Comment was not posted by github-actions[bot], skipping.');
+              return;
+            }
+            // Older checklists have the heading but no marker.
+            if (
+              !body.includes('<!-- nd-reviewer-checklist -->') &&
+              !body.includes('## Review checklist for')
+            ) {
               core.info('Comment is not a reviewer checklist, skipping.');
               return;
             }

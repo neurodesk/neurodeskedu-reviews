@@ -18,6 +18,11 @@ jobs:
   refresh-sha:
     if: github.event.label.name == 'review:refresh'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Job-level, so events skipped by `if` never take the group's pending slot.
+    concurrency:
+      group: on-review-refresh-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       issues: write
 
