@@ -11,6 +11,7 @@ Each notebook carries a unique Review ID (UUID) in its metadata. A corresponding
 | Phase | Label | What happens |
 |-------|-------|-------------|
 | **Queued** | `review:queued` | Issue created, UUID generated, metadata injected |
+| **Tutorial queued** | `tutorial-review:queued` | Tutorial notebook parked for review; assigning a reviewer starts the review |
 | **In progress** | `review:in-progress` | Reviewer checklist posted |
 | **Accepted** | `reviewed` | Commit SHA recorded, badge turns green |
 | **Minor update** | `review:refresh` | SHA re-stamped without full re-review |
